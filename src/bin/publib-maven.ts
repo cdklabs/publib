@@ -30,6 +30,8 @@ import { $, cd, echo, glob, os, path, ProcessOutput, quote, tmpdir } from 'zx';
 const LEGACY_OSSRH_SERVER_ID = 'ossrh';
 const COMPAT_CENTRAL_SERVER_ID = 'central-ossrh';
 
+const MAVEN_CENTRAL_URL = 'https://repo1.maven.org/maven2/';
+
 const NEXUS_MAVEN_STAGING_PLUGIN = 'org.sonatype.plugins:nexus-staging-maven-plugin:1.7.0';
 
 async function main() {
@@ -242,8 +244,17 @@ async function deployCompatOssrh(maven: Maven, options: CompatOssrhPublishOption
   const defaultEndpoint = 'https://ossrh-staging-api.central.sonatype.com/';
   const endpoint = options.endpoint ?? defaultEndpoint;
 
+  // Staging a published version leaves an abandoned staging repository behind,
+  // and its release fails with errors we can't reliably tell apart from other failures
+  const poms = await unpublishedPoms(options.poms);
+  if (poms.length === 0) {
+    echo('⚠️ Version(s) already published. Skipping');
+    return;
+  }
+
   const staged = await deployStagedRepository(maven, {
     ...options,
+    poms,
     endpoint,
     republishWill400: true,
   });
@@ -289,6 +300,39 @@ async function deployCustomNexus(maven: Maven, options: CustomNexusPublishOption
         throw new SimpleError('Release failed');
       }
     }
+  }
+}
+
+/**
+ * The POMs whose version isn't on Maven Central yet
+ *
+ * The path of a POM below the Java root is its path in the Maven repository,
+ * for example `io/github/cdklabs/projen/0.73.9/projen-0.73.9.pom`.
+ *
+ * A released version can take a while to show up on Maven Central,
+ * so the release step still has to handle duplicate versions.
+ */
+async function unpublishedPoms(poms: string[]): Promise<string[]> {
+  const unpublished = [];
+  for (const pom of poms) {
+    if (await isOnMavenCentral(pom)) {
+      echo(`⚠️ ${pom} is already on Maven Central. Skipping`);
+    } else {
+      unpublished.push(pom);
+    }
+  }
+  return unpublished;
+}
+
+async function isOnMavenCentral(pom: string): Promise<boolean> {
+  const url = new URL(pom.split(path.sep).join('/'), MAVEN_CENTRAL_URL);
+  try {
+    const response = await fetch(url, { method: 'HEAD' });
+    return response.ok;
+  } catch (e: any) {
+    // publishing will tell us if the version exists
+    echo(`⚠️ Unable to check ${url}: ${e.message}`);
+    return false;
   }
 }
 
